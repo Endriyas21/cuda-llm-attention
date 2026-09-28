@@ -17,10 +17,10 @@ __device__ void add_up(float* s, int t) {
 
 // One block handles one job (one head of one request).
 // Each thread handles words t, t + T, t + 2T, ...
-//   q : jobs * D        K : jobs * W * D
-//   fracs : jobs * W
+//   q : jobs * D        K : jobs * W * D        V : jobs * W * D
+//   out : jobs * D
 __global__ void attention_kernel(const half* q, const half* K,
-                                 float* fracs, int W, int D) {
+                                 const half* V, half* out, int W, int D) {
   __shared__ float s[T];      // for add_up, one box per thread
   __shared__ float e[MAX_W];  // exp(score) for every word
 
@@ -30,7 +30,8 @@ __global__ void attention_kernel(const half* q, const half* K,
   // Skip the jobs before mine.
   const half* my_q = q + job * D;
   const half* my_K = K + job * W * D;
-  float* my_fracs = fracs + job * W;
+  const half* my_V = V + job * W * D;
+  half* my_out = out + job * D;
 
   // Score my words: dot product of the query and the key, over sqrt(D).
   float my_total = 0.0f;
@@ -47,15 +48,24 @@ __global__ void attention_kernel(const half* q, const half* K,
   s[t] = my_total;
   add_up(s, t);
   float total = s[0];
+  __syncthreads();  // everyone reads s[0] before s is reused
 
-  // Each word's fraction of the attention.
-  for (int i = t; i < W; i += T) {
-    my_fracs[i] = e[i] / total;
+  // Mix the values, one output number at a time.
+  for (int j = 0; j < D; j++) {
+    float my_part = 0.0f;
+    for (int i = t; i < W; i += T) {
+      my_part += e[i] / total * __half2float(my_V[i * D + j]);
+    }
+    s[t] = my_part;
+    add_up(s, t);
+    if (t == 0) {
+      my_out[j] = __float2half(s[0]);
+    }
   }
 }
 
 // Called from Python. The arrays are already in GPU memory.
-extern "C" void run_attention(const half* q, const half* K, float* fracs,
-                              int jobs, int W, int D) {
-  attention_kernel<<<jobs, T>>>(q, K, fracs, W, D);
+extern "C" void run_attention(const half* q, const half* K, const half* V,
+                              half* out, int jobs, int W, int D) {
+  attention_kernel<<<jobs, T>>>(q, K, V, out, W, D);
 }
