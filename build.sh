@@ -1,5 +1,8 @@
 #!/bin/sh
-# Builds libattention.so, the library that attention.py loads.
+# Builds the libraries that the Python files load. Needs nvcc.
 set -e
 cd "$(dirname "$0")"
-nvcc -O3 -shared -Xcompiler -fPIC attention.cu -o libattention.so
+FLAGS="-O3 -std=c++17 -shared -Xcompiler -fPIC"
+nvcc $FLAGS attention.cu -o libattention.so
+nvcc $FLAGS decode.cu -o libdecode.so
+echo "built libattention.so and libdecode.so"
