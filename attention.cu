@@ -15,6 +15,17 @@ __device__ void add_up(float* s, int t) {
   }
 }
 
+// The same rounds, but keeps the biggest number instead of the sum.
+__device__ void max_up(float* s, int t) {
+  __syncthreads();
+  for (int gap = 1; gap < T; gap = gap * 2) {
+    if (t % (2 * gap) == 0) {
+      s[t] = fmaxf(s[t], s[t + gap]);
+    }
+    __syncthreads();
+  }
+}
+
 // One block handles one job (one head of one request).
 // Each thread handles words t, t + T, t + 2T, ...
 //   q : jobs * D        K : jobs * W * D        V : jobs * W * D
@@ -22,7 +33,7 @@ __device__ void add_up(float* s, int t) {
 __global__ void attention_kernel(const half* q, const half* K,
                                  const half* V, half* out, int W, int D) {
   __shared__ float s[T];      // for add_up, one box per thread
-  __shared__ float e[MAX_W];  // exp(score) for every word
+  __shared__ float e[MAX_W];  // the score, then exp(score - biggest), for every word
 
   int job = blockIdx.x;
   int t = threadIdx.x;
@@ -34,13 +45,26 @@ __global__ void attention_kernel(const half* q, const half* K,
   half* my_out = out + job * D;
 
   // Score my words: dot product of the query and the key, over sqrt(D).
-  float my_total = 0.0f;
+  float my_max = -1e30f;
   for (int i = t; i < W; i += T) {
     float score = 0.0f;
     for (int j = 0; j < D; j++) {
       score += __half2float(my_q[j]) * __half2float(my_K[i * D + j]);
     }
-    e[i] = expf(score / sqrtf((float)D));
+    e[i] = score / sqrtf((float)D);
+    my_max = fmaxf(my_max, e[i]);
+  }
+
+  // Find the biggest score. expf overflows above about 88, so we subtract the
+  // biggest score first. The largest exponent is then 0, and softmax is unchanged.
+  s[t] = my_max;
+  max_up(s, t);
+  float biggest = s[0];
+  __syncthreads();  // everyone reads s[0] before s is reused
+
+  float my_total = 0.0f;
+  for (int i = t; i < W; i += T) {
+    e[i] = expf(e[i] - biggest);
     my_total += e[i];
   }
 
