@@ -129,6 +129,7 @@ def main():
     versions = {
         "generic, not split": lambda: decode(*inputs, whole),
         "generic": lambda: decode(*inputs, plan),
+        "jit, not split": lambda: decode(*inputs, whole, run=jit.run),
         "jit": lambda: decode(*inputs, plan, run=jit.run),
         "triton": lambda: triton_decode(*inputs, plan),
     }
