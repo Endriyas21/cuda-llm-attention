@@ -40,7 +40,46 @@ python qwen.py --jit
 
 ## Results
 
-Not measured yet.
+Measured on an NVIDIA Tesla T4 (peak memory bandwidth 320 GB/s). Each time is the median of 100 runs. 32 requests, 32 heads, head size 128, fp16, page size 16.
+
+**Every request has 2,048 tokens**
+
+| Version | Time | Share of peak bandwidth |
+|---|---|---|
+| First version (`attention.cu`) | 98.19 ms | 3.4% |
+| Generic kernel | 13.88 ms | 24.2% |
+| **JIT kernel** | **4.61 ms** | **72.8%** |
+
+**Mixed lengths, 128 to 2,048 tokens**
+
+| Version | Time | Share of peak bandwidth |
+|---|---|---|
+| Padded PyTorch | 4.22 ms | 42.2% |
+| Generic kernel | 7.55 ms | 23.6% |
+| Triton version (not tuned) | 12.70 ms | 14.0% |
+| **JIT kernel** | **2.52 ms** | **70.8%** |
+| FlashInfer | 2.38 ms | 75.0% |
+
+- The scheduler did not split any request in this setup, because 1,024 blocks already keep the T4 busy. The next table shows a case where it does.
+- The Triton version pads the query to 16 rows for `tl.dot`. With one query head per KV head, 15 of them are wasted.
+
+**Few requests: 4 requests, 2 KV heads, 7 query heads per KV head, head size 64, mixed lengths**
+
+| Version | Time |
+|---|---|
+| Generic kernel, requests not split | 3.63 ms |
+| Generic kernel, split into 18 chunks | 0.44 ms |
+| **JIT kernel, split** | **0.125 ms** |
+| Triton version, split | 0.119 ms |
+| Padded PyTorch | 0.40 ms |
+
+- Without splitting there are only 8 blocks for the T4's 40 cores, and everyone waits for the longest request.
+- FlashInfer 0.7.8 is missing here because its kernel does not support 7 query heads per KV head.
+
+**Qwen2.5-0.5B, JIT kernel**
+
+- Same next token as Hugging Face in 99.9% of 1,024 steps. Both get the same previous tokens at each step.
+- 822 tokens/s with 32 requests at a time.
 
 ## Limits
 
