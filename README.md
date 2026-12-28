@@ -65,13 +65,12 @@ Measured on an NVIDIA Tesla T4 (peak memory bandwidth 320 GB/s). Each time is th
 
 **Few requests: 4 requests, 2 KV heads, 7 query heads per KV head, head size 64, mixed lengths**
 
-| Version | Time |
-|---|---|
-| Generic kernel, requests not split | 3.63 ms |
-| Generic kernel, split into 18 chunks | 0.44 ms |
-| **JIT kernel, split** | **0.125 ms** |
-| Triton version, split | 0.119 ms |
-| Padded PyTorch | 0.40 ms |
+| Version | Requests not split | Split into 18 chunks | Speedup |
+|---|---|---|---|
+| Generic kernel | 3.00 ms | 0.44 ms | 6.8x |
+| **JIT kernel** | 0.675 ms | **0.119 ms** | **5.6x** |
+
+For comparison, the Triton version takes 0.118 ms (split) and padded PyTorch takes 0.43 ms.
 
 - Without splitting there are only 8 blocks for the T4's 40 cores, and everyone waits for the longest request.
 - FlashInfer 0.7.8 is missing here because its kernel does not support 7 query heads per KV head.
