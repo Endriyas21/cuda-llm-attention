@@ -1,16 +1,16 @@
 """Compares every version of the decode kernel with PyTorch.
 
-    python test_decode.py            generic kernel
-    python test_decode.py --all      also JIT and Triton
+    python -m tests.test_decode      generic kernel
+    python -m tests.test_decode --all      also JIT and Triton
 """
 import random
 import sys
 
 import torch
 
-from decode import decode
-from kv_cache import PagedKVCache
-from scheduler import make_plan
+from runtime.decode import decode
+from runtime.kv_cache import PagedKVCache
+from runtime.scheduler import make_plan
 
 LIMIT = 0.01  # the biggest gap we accept (inputs and outputs are fp16)
 
@@ -87,8 +87,8 @@ def run_cases(name, fn, device="cuda", page_sizes=(1, 16)):
 def main():
     ok = run_cases("generic", decode)
     if "--all" in sys.argv:
-        import jit
-        from triton_decode import triton_decode
+        from runtime import jit
+        from runtime.triton_decode import triton_decode
         ok &= run_cases("jit", lambda *a: decode(*a, run=jit.run))
         ok &= run_cases("triton", triton_decode, page_sizes=(16,))
     return 0 if ok else 1

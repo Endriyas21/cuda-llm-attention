@@ -65,7 +65,7 @@ def partials(q, K, V, page_ids, page_starts, plan):
 
 def triton_decode(q, K, V, page_ids, page_starts, plan):
     """Same inputs and output as decode.decode. The merge stage is shared."""
-    import decode
+    from runtime import decode
     R, H, D = q.shape
     KVH = K.shape[1]
     q = q.contiguous()

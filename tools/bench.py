@@ -1,7 +1,7 @@
 """Measures every version on the same inputs.
 
-    python bench.py                      peak bandwidth looked up by GPU name
-    python bench.py --peak-gbs 1555      or given by you
+    python -m tools.bench                peak bandwidth looked up by GPU name
+    python -m tools.bench --peak-gbs 1555      or given by you
 
 Each number is the median of 100 runs after 20 warm-up runs.
 """
@@ -13,11 +13,11 @@ import time
 import torch
 import torch.nn.functional as F
 
-import jit
-from attention import attention
-from decode import decode
-from scheduler import make_plan
-from triton_decode import triton_decode
+from runtime import jit
+from runtime.attention import attention
+from runtime.decode import decode
+from runtime.scheduler import make_plan
+from runtime.triton_decode import triton_decode
 
 PEAK_GBS = {"Tesla T4": 320, "NVIDIA A100-SXM4-40GB": 1555,
             "NVIDIA A100-SXM4-80GB": 2039, "NVIDIA A100 80GB PCIe": 1935}
@@ -148,7 +148,7 @@ def main():
         if name != "jit":
             print(f"  vs {name:22s} {ms[name] / ms['jit']:.2f}x")
 
-    path = "results_" + gpu.replace(" ", "_") + ".json"
+    path = f"results/bench_{gpu}_r{R}_k{KVH}_g{G}_d{D}.json".replace(" ", "_")
     with open(path, "w") as f:
         json.dump(results, f, indent=2)
     print("\nsaved", path)
