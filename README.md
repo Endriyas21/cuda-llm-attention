@@ -6,16 +6,15 @@ When an LLM writes text, every new token looks back at the keys and values of al
 
 ## What is inside
 
-| File | What it does |
+| Folder | What it holds |
 |---|---|
-| `attention.cu`, `attention.py` | First version. Every request has the same length. Kept as the baseline. |
-| `decode_kernel.h`, `decode.cu`, `decode.py` | Main kernel: grouped-query attention over a paged KV cache |
-| `kv_cache.py` | Paged KV cache: reserve, write and release pages |
-| `scheduler.py` | Splits long requests into chunks so GPU blocks get similar work |
-| `jit.cu`, `jit.py` | Compiles the kernel at run time with NVRTC, with the sizes fixed |
-| `triton_decode.py` | The same kernel in Triton, for comparison |
-| `qwen.py` | Runs Qwen2.5 on this library and checks it against Hugging Face |
-| `bench.py` | Speed of every version, PyTorch and FlashInfer |
+| `src/` | CUDA code: the first kernel (`attention.cu`), the main kernel (`decode_kernel.h`, `decode.cu`) and the NVRTC part (`jit.cu`) |
+| `runtime/` | Paged KV cache, scheduler, kernel wrappers, model config and the engine that runs Qwen2 and Llama models |
+| `tools/` | Layer checker, model checker, speed test and kernel benchmark |
+| `tests/` | All tests. The cache, engine and checker tests need no GPU |
+| `results/` | Measured numbers |
+
+The engine uses the weights, norms and MLPs of the Hugging Face model. The rotary embedding, KV cache, layer loop and decode attention are its own.
 
 ## How the main kernel works
 
@@ -27,16 +26,20 @@ When an LLM writes text, every new token looks back at the keys and values of al
 
 ## Run it
 
-Needs an NVIDIA GPU, the CUDA toolkit and PyTorch. `qwen.py` also needs `transformers`, and `bench.py` uses `flashinfer-python` if it is installed.
+Needs an NVIDIA GPU, the CUDA toolkit and PyTorch. The engine and checkers also need `transformers`, and `tools/bench.py` uses `flashinfer-python` if it is installed.
 
 ```bash
-sh build.sh
-python test_kv_cache.py
-python test_attention.py
-python test_decode.py --all
-python bench.py
-python qwen.py --jit
+sh src/build.sh
+python -m tests.run_all
+python -m tools.bench
+python -m tools.check_model --model Qwen/Qwen2.5-0.5B --jit
+python -m tools.check_model --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --jit
+python -m tools.speed --model Qwen/Qwen2.5-0.5B --jit
 ```
+
+## How the layer checker works
+
+It runs the same tokens through Hugging Face in fp32, Hugging Face in fp16, and this engine in fp16. The gap between the first two comes only from fp16 rounding, so it is the floor. Every part of every layer passes if this engine's error is at most twice the floor there. The first part that fails is where to look for the bug. The last 16 tokens of each text go through the decode kernel one at a time, so the kernel itself is what gets checked.
 
 ## Results
 
