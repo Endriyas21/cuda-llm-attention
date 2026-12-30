@@ -18,6 +18,7 @@ class Plan:
         self.num_requests = len(first) - 1
         self.req, self.begin, self.end = ints(req), ints(begin), ints(end)
         self.first = ints(first)
+        self.buffers = None  # scratch memory for decode, shared by all layers of a step
 
 
 def chunk_size(lengths, kv_heads, page_size, cores):

@@ -48,8 +48,11 @@ def decode(q, K, V, page_ids, page_starts, plan, run=generic):
 
     q = q.contiguous()
     n = plan.num_chunks
-    part_ms = torch.empty(n, KVH, G, 2, device=q.device)
-    part_acc = torch.empty(n, KVH, G, D, device=q.device)
+    shape = (n, KVH, G)
+    if plan.buffers is None or plan.buffers[1].shape != (*shape, D):
+        plan.buffers = (torch.empty(*shape, 2, device=q.device),
+                        torch.empty(*shape, D, device=q.device))
+    part_ms, part_acc = plan.buffers
     out = torch.empty_like(q)
     pointers = [x.data_ptr() for x in (q, K, V, page_ids, page_starts, plan.req,
                                        plan.begin, plan.end, part_ms, part_acc)]
