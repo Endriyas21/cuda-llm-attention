@@ -2,7 +2,10 @@
 
     torchrun --nproc-per-node 2 -m tools.two_gpus --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --jit
 
-1. Times an all-reduce for many sizes and fits  time = a + bytes / b.
+1. Times an all-reduce for many sizes, in two ways: many in a row, and one at a time
+   between matrix multiplies, as in a real step. In a row, one all-reduce can start while
+   the last one is finishing, so that way looks cheaper than it is in a step. The fit
+   time = a + bytes / b  uses the second way.
 2. Times decode steps on one GPU, on two GPUs, and on two GPUs without the all-reduces.
    The last one gives wrong tokens. It is only there to time the work between them.
 3. Compares  step without all-reduces + number of all-reduces * (a + bytes / b)
@@ -22,7 +25,7 @@ from runtime import parallel
 from runtime.engine import Engine, generate
 from tools.check_model import STARTS, TOPICS, load, split_engine
 
-SIZES = [2 ** p for p in range(10, 27, 2)]  # 1 KiB to 64 MiB
+SIZES = [2 ** p for p in range(10, 25, 2)]  # 1 KiB to 16 MiB
 
 
 def reduce_ms(size, repeats=9, calls=20):
@@ -39,6 +42,34 @@ def reduce_ms(size, repeats=9, calls=20):
         if turn:  # the first group is a warm-up
             times.append((time.perf_counter() - begin) / calls * 1000)
     return median(times)
+
+
+def reduce_between_work_ms(size, repeats=9, calls=44):
+    """What one all-reduce adds when it alternates with GPU work, in ms.
+
+    Also returns the ms Python spends inside one all_reduce call.
+    """
+    x = torch.zeros(size // 2, dtype=torch.half, device="cuda")
+    y = torch.zeros(32, 2048, dtype=torch.half, device="cuda")
+    w = torch.zeros(2048, 2048, dtype=torch.half, device="cuda")
+
+    def loop(reduce):
+        dist.barrier()
+        torch.cuda.synchronize()
+        begin, inside = time.perf_counter(), 0.0
+        for _ in range(calls):
+            for _ in range(4):
+                y @ w
+            if reduce:
+                call = time.perf_counter()
+                parallel.all_reduce(x)
+                inside += time.perf_counter() - call
+        torch.cuda.synchronize()
+        return (time.perf_counter() - begin) / calls * 1000, inside / calls * 1000
+
+    loop(True), loop(False)  # warm up
+    runs = [(loop(True), loop(False)) for _ in range(repeats)]
+    return median(a[0] - b[0] for a, b in runs), median(a[1] for a, _ in runs)
 
 
 def fit(sizes, times):
@@ -78,11 +109,13 @@ def main():
         run["run"] = jit.run
 
     say(f"{args.model}, {torch.cuda.get_device_name()}\n\n1. all-reduce between the two GPUs")
-    times = [reduce_ms(n) for n in SIZES]
+    in_a_row = [reduce_ms(n) for n in SIZES]
+    between = [reduce_between_work_ms(n) for n in SIZES]
+    times = [ms for ms, _ in between]
     a, b = fit(SIZES, times)
-    say(f"  {'KiB':>8s} {'measured us':>12s} {'fit us':>10s} {'GB/s':>7s}")
-    for n, t in zip(SIZES, times):
-        say(f"  {n // 1024:8d} {t * 1000:12.1f} {(a + n / b) * 1000:10.1f} {n / t / 1e6:7.2f}")
+    say(f"  {'KiB':>8s} {'in a row us':>12s} {'between work us':>16s} {'fit us':>9s} {'Python us':>10s}")
+    for n, row, (t, python) in zip(SIZES, in_a_row, between):
+        say(f"  {n // 1024:8d} {row * 1000:12.1f} {t * 1000:16.1f} {(a + n / b) * 1000:9.1f} {python * 1000:10.1f}")
     say(f"  fit: {a * 1000:.1f} us + bytes / {b / 1e6:.2f} GB/s")
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
@@ -114,7 +147,7 @@ def main():
                     ms[name] += got
         split.reduce = parallel.all_reduce
         n = batch * hidden * 2  # one fp16 hidden state per request
-        each = reduce_ms(n)
+        each, _ = reduce_between_work_ms(n)
         if rank == 0:
             one, two, alone = (median(ms[k]) for k in ms)
             out.append({"batch": batch, "one_ms": one, "two_ms": two, "no_reduce_ms": alone,
@@ -126,16 +159,18 @@ def main():
             say(f"  {r['batch']:5d} {r['one_ms']:9.2f} {r['two_ms']:9.2f} {r['one_ms'] / r['two_ms']:7.2f}x "
                 f"{r['batch'] / r['two_ms'] * 1000:9.0f} {r['no_reduce_ms']:10.2f}")
         say(f"\n3. cost model: no reduce + {2 * layers} all-reduces")
-        say(f"  {'batch':>5s} {'KiB each':>9s} {'us each':>8s} {'fit us':>8s} {'predicted':>10s} {'measured':>9s} {'error':>7s}")
+        say(f"  {'batch':>5s} {'KiB each':>9s} {'us each':>8s} {'fit us':>8s} {'in step us':>11s} {'predicted':>10s} {'measured':>9s} {'error':>7s}")
         for r in out:
             say(f"  {r['batch']:5d} {r['reduce_bytes'] // 1024:9d} {r['reduce_ms'] * 1000:8.1f} "
-                f"{(a + r['reduce_bytes'] / b) * 1000:8.1f} {r['predicted_ms']:10.2f} {r['two_ms']:9.2f} "
+                f"{(a + r['reduce_bytes'] / b) * 1000:8.1f} "
+                f"{(r['two_ms'] - r['no_reduce_ms']) / (2 * layers) * 1000:11.1f} {r['predicted_ms']:10.2f} {r['two_ms']:9.2f} "
                 f"{r['predicted_ms'] / r['two_ms'] - 1:+7.1%}")
         os.makedirs("results", exist_ok=True)
         path = f"results/two_gpus_{args.model.split('/')[-1]}.json"
         with open(path, "w") as f:
             json.dump({"model": args.model, "gpu": torch.cuda.get_device_name(), "a_ms": a,
-                       "b_bytes_per_ms": b, "sizes": SIZES, "times_ms": times, "steps": out}, f, indent=2)
+                       "b_bytes_per_ms": b, "sizes": SIZES, "in_a_row_ms": in_a_row, "times_ms": times,
+                       "steps": out}, f, indent=2)
         say("saved", path)
     parallel.stop()
 
