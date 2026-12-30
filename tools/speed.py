@@ -14,6 +14,7 @@ def main():
     parser.add_argument("--new-tokens", type=int, default=128)
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--jit", action="store_true")
+    parser.add_argument("--no-fused", action="store_true", help="use PyTorch operations instead")
     args = parser.parse_args()
     run = {}
     if args.jit:
@@ -23,7 +24,7 @@ def main():
     texts = [s.format(t) for t in TOPICS for s in STARTS]
     prompts = [tokenizer(texts[i % len(texts)], return_tensors="pt").input_ids[0].cuda()
                for i in range(args.batch)]
-    engine = Engine(load(args.model, torch.half), **run)
+    engine = Engine(load(args.model, torch.half), fused=False if args.no_fused else None, **run)
     generate(engine, prompts, 8)  # warm up
     tokens, seconds = generate(engine, prompts, args.new_tokens)
     speed = args.batch * (args.new_tokens - 1) / seconds

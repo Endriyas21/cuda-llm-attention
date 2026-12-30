@@ -1,7 +1,8 @@
 """Runs a Hugging Face Qwen2 or Llama model with our KV cache and decode kernel.
 
-The weights, norms and MLPs come from the Hugging Face model. The rotary
-embedding, KV cache, layer loop and decode attention are ours.
+The weights and MLPs come from the Hugging Face model. The rotary embedding,
+KV cache, layer loop, decode attention and (in decode steps on a GPU) the norms
+are ours.
 """
 import time
 
@@ -10,57 +11,86 @@ import torch.nn.functional as F
 
 from runtime.config import ModelConfig
 from runtime.decode import decode, generic
+from runtime.fused import prepare, rms_norm
 from runtime.kv_cache import PagedKVCache
 from runtime.scheduler import make_plan
 
 
-def rotate(x, positions, theta):
-    """Rotary position embedding. x: (tokens, heads, D), positions: (tokens,)."""
-    D = x.shape[-1]
-    freq = theta ** (-torch.arange(0, D, 2, device=x.device).float() / D)
-    angle = positions.float()[:, None] * freq
-    cos = torch.cat([angle.cos()] * 2, dim=-1)[:, None, :]
-    sin = torch.cat([angle.sin()] * 2, dim=-1)[:, None, :]
+def rotate(x, cosine, sine):
+    """Rotary position embedding. x: (tokens, heads, D), cosine and sine: (tokens, D / 2)."""
     a, b = x.float().chunk(2, dim=-1)
-    return (x.float() * cos + torch.cat([-b, a], dim=-1) * sin).to(x.dtype)
+    c, s = cosine[:, None], sine[:, None]
+    return torch.cat([a * c - b * s, b * c + a * s], dim=-1).to(x.dtype)
 
 
 class Engine:
     def __init__(self, hf_model, num_pages=4096, page_size=16, run=generic,
-                 attention=decode, kv_dtype=torch.half):
-        """attention: runtime.decode.decode, or reference_decode for tests on a CPU."""
+                 attention=decode, kv_dtype=torch.half, fused=None):
+        """attention: runtime.decode.decode, or reference_decode for tests on a CPU.
+
+        fused: use the kernels in src/fused.cu for decode steps. Default: yes on a GPU.
+        """
         self.model, self.run, self.attention = hf_model, run, attention
         self.config = c = ModelConfig.from_hf(hf_model.config)
         self.device = hf_model.lm_head.weight.device
+        self.fused = self.device.type == "cuda" if fused is None else fused
         self.cache = PagedKVCache(c.layers, num_pages, c.kv_heads, c.head_dim,
                                   page_size, self.device, kv_dtype)
+        D = c.head_dim
+        self.freq = c.rope_theta ** (-torch.arange(0, D, 2, device=self.device).float() / D)
+        if self.fused:
+            self.qkv = [self._join(layer.self_attn) for layer in hf_model.model.layers]
 
-    def forward(self, tokens, positions, pages, slots, attend, record=None):
+    @staticmethod
+    def _join(attn):
+        """One weight matrix that computes q, k and v together."""
+        parts = (attn.q_proj, attn.k_proj, attn.v_proj)
+        weight = torch.cat([p.weight.detach() for p in parts])
+        bias = None if attn.q_proj.bias is None else torch.cat([p.bias.detach() for p in parts])
+        return weight, bias
+
+    def angles(self, positions):
+        """Cosine and sine for the rotary embedding. The same for every layer."""
+        angle = positions.float()[:, None] * self.freq
+        return angle.cos(), angle.sin()
+
+    def forward(self, tokens, positions, pages, slots, attend, record=None, fused=False):
         """tokens: (n,). attend(layer, q, k, v) returns (n, heads, D).
 
         If record is a dict, it collects what each part of the model puts out.
+        With fused, k and v are already in the cache and attend gets None for them.
         """
         def note(name, x):
             if record is not None:
                 record.setdefault(name, []).append(x.detach())
             return x
 
+        def norm(module, x):
+            if fused:
+                return rms_norm(x, module.weight, module.variance_epsilon)
+            return module(x)
+
         c, body = self.config, self.model.model
+        cosine, sine = self.angles(positions)
         x = note("embedding", body.embed_tokens(tokens))
         for i, layer in enumerate(body.layers):
-            y = note(f"{i}.input_norm", layer.input_layernorm(x))
+            y = note(f"{i}.input_norm", norm(layer.input_layernorm, x))
             attn = layer.self_attn
-            q = attn.q_proj(y).view(-1, c.heads, c.head_dim)
-            k = attn.k_proj(y).view(-1, c.kv_heads, c.head_dim)
-            v = attn.v_proj(y).view(-1, c.kv_heads, c.head_dim)
-            q = rotate(q, positions, c.rope_theta)
-            k = rotate(k, positions, c.rope_theta)
-            self.cache.write(i, pages, slots, k, v)
+            if fused:
+                q = prepare(F.linear(y, *self.qkv[i]), cosine, sine, pages, slots,
+                            self.cache.k[i], self.cache.v[i], c.heads)
+                k = v = None
+            else:
+                q = attn.q_proj(y).view(-1, c.heads, c.head_dim)
+                k = attn.k_proj(y).view(-1, c.kv_heads, c.head_dim)
+                v = attn.v_proj(y).view(-1, c.kv_heads, c.head_dim)
+                q, k = rotate(q, cosine, sine), rotate(k, cosine, sine)
+                self.cache.write(i, pages, slots, k, v)
             y = attend(i, q, k, v).reshape(len(tokens), -1).to(x.dtype)
             x = x + note(f"{i}.attention", attn.o_proj(y))
-            y = note(f"{i}.mlp_norm", layer.post_attention_layernorm(x))
+            y = note(f"{i}.mlp_norm", norm(layer.post_attention_layernorm, x))
             x = note(f"{i}.output", x + note(f"{i}.mlp", layer.mlp(y)))
-        return note("logits", self.model.lm_head(note("final_norm", body.norm(x))))
+        return note("logits", self.model.lm_head(note("final_norm", norm(body.norm, x))))
 
     def prefill(self, rid, tokens):
         """Process a whole prompt with PyTorch attention. Returns the last logits."""
@@ -83,9 +113,10 @@ class Engine:
         cache = self.cache
         starts = [cache.reserve(rid, 1) for rid in rids]
         P = cache.page_size
+        kind = torch.int32 if self.fused else torch.int64
         pages = torch.tensor([cache.pages[rid][s // P] for rid, s in zip(rids, starts)],
-                             device=self.device)
-        slots = torch.tensor([s % P for s in starts], device=self.device)
+                             dtype=kind, device=self.device)
+        slots = torch.tensor([s % P for s in starts], dtype=kind, device=self.device)
         page_ids, page_starts = cache.table(rids)
         plan = make_plan([s + 1 for s in starts], self.config.kv_heads, P, self.device)
 
@@ -94,7 +125,7 @@ class Engine:
                                   page_ids, page_starts, plan, self.run)
 
         positions = torch.tensor(starts, device=self.device)
-        return self.forward(tokens, positions, pages, slots, attend, record)
+        return self.forward(tokens, positions, pages, slots, attend, record, self.fused)
 
 
 @torch.no_grad()

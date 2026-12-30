@@ -5,7 +5,7 @@ import sys
 import torch
 
 CPU = [["tests.test_kv_cache"], ["tests.test_engine"]]
-GPU = [["tests.test_attention"], ["tests.test_decode", "--all"]]
+GPU = [["tests.test_attention"], ["tests.test_decode", "--all"], ["tests.test_fused"]]
 
 
 def main():

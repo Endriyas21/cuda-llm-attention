@@ -36,7 +36,7 @@ def compile_ptx(D, G, P, KVH, arch):
         source = f.read()
     options = [f"-DJIT_D={D}", f"-DJIT_G={G}", f"-DJIT_P={P}", f"-DJIT_KVH={KVH}",
                f"--gpu-architecture=compute_{arch}", "-std=c++17"]
-    options += [f"-I{path}" for path in include_folders()]
+    options += [f"-I{path}" for path in [os.path.join(ROOT, "src")] + include_folders()]
     array = (ctypes.c_char_p * len(options))(*[x.encode() for x in options])
     lib = _load()
     if lib.jit_compile(source.encode(), array, len(options)):
