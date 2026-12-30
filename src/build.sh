@@ -7,5 +7,5 @@ FLAGS="-O3 -std=c++17 -shared -Xcompiler -fPIC"
 mkdir -p ../build
 nvcc $FLAGS attention.cu -o ../build/libattention.so
 nvcc $FLAGS decode.cu -o ../build/libdecode.so
-nvcc $FLAGS jit.cu -o ../build/libjit.so -L"$CUDA/lib64" -L"$CUDA/lib64/stubs" -lnvrtc -lcuda
+nvcc $FLAGS jit.cu -o ../build/libjit.so -L"$CUDA/lib64" -lnvrtc -ldl
 echo "built libattention.so, libdecode.so and libjit.so in build/"

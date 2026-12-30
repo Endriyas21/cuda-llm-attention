@@ -9,7 +9,7 @@ import os
 import sys
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, logging
 
 from runtime.engine import Engine, generate
 from tools.layers import compare, first_failure, record_hf, record_ours, show
@@ -21,6 +21,9 @@ STARTS = ["The history of {} began", "A short story about {}:", "The most import
 TOPICS = ["the ocean", "bread", "the moon", "computers", "music", "coffee", "bridges", "mathematics",
           "rain", "football", "electricity", "language", "trees", "cities", "medicine", "airplanes",
           "money", "sleep", "volcanoes", "books"]
+
+
+logging.set_verbosity_error()  # hide the same warning repeated for every prompt
 
 
 def load(name, dtype):
