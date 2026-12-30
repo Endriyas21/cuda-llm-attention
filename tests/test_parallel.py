@@ -23,21 +23,20 @@ def make(family):
                                         num_key_value_heads=2, **COMMON)).eval()
 
 
-def split(family, rank, dtype, reduce=parallel.all_reduce):
-    model = make(family).to(dtype)
-    config = parallel.split_model(model, rank, 2)
+def split(folder, family, rank, dtype, reduce=parallel.all_reduce):
+    model, config = parallel.load_share(os.path.join(folder, family), rank, 2, dtype, "cpu")
     return Engine(model, num_pages=64, attention=reference_decode, kv_dtype=dtype,
                   config=config, reduce=reduce)
 
 
-def check(rank, family):
+def check(rank, family, folder):
     model = make(family)
     torch.manual_seed(1)
     prompts = [torch.randint(0, 300, (n,)) for n in (3, 17, 40)]
     with torch.no_grad():
         want = torch.stack([model.generate(p[None], max_new_tokens=12, min_new_tokens=12,
                                            do_sample=False)[0, len(p):] for p in prompts])
-    engine = split(family, rank, torch.float)
+    engine = split(folder, family, rank, torch.float)
     whole = sum(p.numel() for p in model.model.layers.parameters())
     ours = sum(p.numel() for p in engine.model.model.layers.parameters())
     assert ours < 0.51 * whole, f"a share holds {ours} of {whole} weights"
@@ -45,14 +44,14 @@ def check(rank, family):
     parallel.same_everywhere(got, "tokens")
     assert torch.equal(got, want), f"{family}: tokens differ from Hugging Face"
 
-    rows = layer_check(model, split(family, rank, torch.half), prompts[1:])
+    rows = layer_check(model, split(folder, family, rank, torch.half), prompts[1:])
     assert first_failure(rows) is None, [r for r in rows if not r["ok"]][:3]
     if rank == 0:
         print(f"{family} on 2 processes: same tokens as Hugging Face, "
               f"all {len(rows)} parts within the limit")
 
 
-def check_missing_reduce(rank):
+def check_missing_reduce(rank, folder):
     """Leave out one all-reduce, the MLP one of layer 1. The checker must name it."""
     calls = [0]
 
@@ -61,18 +60,18 @@ def check_missing_reduce(rank):
         return x if (calls[0] - 1) % 8 == 3 else parallel.all_reduce(x)  # 4 layers, 2 each
 
     prompts = [torch.randint(0, 300, (n,), generator=torch.Generator().manual_seed(n)) for n in (20, 33)]
-    bad = first_failure(layer_check(make("llama"), split("llama", rank, torch.half, reduce), prompts))
+    bad = first_failure(layer_check(make("llama"), split(folder, "llama", rank, torch.half, reduce), prompts))
     assert bad == "1.mlp", f"expected 1.mlp, got {bad}"
     if rank == 0:
         print("a missing all-reduce is found in the right layer")
 
 
-def worker(rank, path):
+def worker(rank, folder):
     torch.set_num_threads(1)
-    dist.init_process_group("gloo", init_method=f"file://{path}", rank=rank, world_size=2)
-    check(rank, "qwen2")
-    check(rank, "llama")
-    check_missing_reduce(rank)
+    dist.init_process_group("gloo", init_method=f"file://{folder}/meet", rank=rank, world_size=2)
+    check(rank, "qwen2", folder)
+    check(rank, "llama", folder)
+    check_missing_reduce(rank, folder)
     try:
         parallel.same_everywhere(torch.tensor(rank), "the ranks")
     except RuntimeError:
@@ -83,14 +82,19 @@ def worker(rank, path):
 
 
 def main():
-    try:
-        parallel.split_model(tiny("llama"), 0, 2)  # has only 1 KV head
-    except ValueError as error:
-        print("rejected:", error)
-    else:
-        raise AssertionError("split a single KV head")
     with tempfile.TemporaryDirectory() as folder:
-        mp.spawn(worker, (os.path.join(folder, "meet"),), nprocs=2)
+        tiny("llama").save_pretrained(os.path.join(folder, "one KV head"))
+        try:
+            parallel.load_share(os.path.join(folder, "one KV head"), 0, 2, device="cpu")
+        except ValueError as error:
+            print("rejected:", error)
+        else:
+            raise AssertionError("split a single KV head")
+        make("qwen2").save_pretrained(os.path.join(folder, "qwen2"))
+        # Small files, so that the weights are spread over several of them.
+        make("llama").save_pretrained(os.path.join(folder, "llama"), max_shard_size="1MB")
+        assert len([f for f in os.listdir(os.path.join(folder, "llama")) if f.endswith("safetensors")]) > 1
+        mp.spawn(worker, (folder,), nprocs=2)
     return 0
 
 

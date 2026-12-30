@@ -50,6 +50,9 @@ class Engine:
         """One weight matrix that computes q, k and v together."""
         parts = (attn.q_proj, attn.k_proj, attn.v_proj)
         weight = torch.cat([p.weight.detach() for p in parts])
+        # Let the three layers use the joined matrix, so that memory holds one copy.
+        for p, rows in zip(parts, weight.split([p.weight.shape[0] for p in parts])):
+            p.weight = torch.nn.Parameter(rows, requires_grad=False)
         bias = None if attn.q_proj.bias is None else torch.cat([p.bias.detach() for p in parts])
         return weight, bias
 
