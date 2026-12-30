@@ -3,6 +3,8 @@
 //   jit.cu compiles it while the program runs, with the sizes fixed (JIT version).
 #include <cuda_fp16.h>
 
+#include "warp_sum.h"
+
 const int WARPS = 4;  // 4 warps of 32 threads = 128 threads per block
 
 #ifdef JIT_D
@@ -12,14 +14,6 @@ const int MAX_D = JIT_D;
 const int MAX_G = 8;    // most query heads that can share one KV head
 const int MAX_D = 128;  // biggest head size
 #endif
-
-// Adds x over the 32 threads of a warp. Every thread gets the total.
-__device__ float warp_sum(float x) {
-  for (int gap = 16; gap > 0; gap = gap / 2) {
-    x += __shfl_xor_sync(0xffffffff, x, gap);  // swap with the thread gap away
-  }
-  return x;
-}
 
 // One block handles one chunk of one request, for one KV head and the G query
 // heads that share it. K and V are read once for all G queries.
