@@ -78,10 +78,16 @@ For comparison, the Triton version takes 0.118 ms (split) and padded PyTorch tak
 - Without splitting there are only 8 blocks for the T4's 40 cores, and everyone waits for the longest request.
 - FlashInfer 0.7.8 is missing here because its kernel does not support 7 query heads per KV head.
 
-**Qwen2.5-0.5B, JIT kernel**
+**Whole models, JIT kernel, checked against Hugging Face**
 
-- Same next token as Hugging Face in 99.9% of 1,024 steps. Both get the same previous tokens at each step.
-- 822 tokens/s with 32 requests at a time.
+| | Qwen2.5-0.5B | TinyLlama-1.1B |
+|---|---|---|
+| Same next token as Hugging Face | 99.83% of 12,600 steps | 99.87% of 12,600 steps |
+| Layer check | all 123 parts passed | all 113 parts passed |
+| Error of the worst layer output, compared with fp16 rounding alone | 1.05x | 0.98x |
+| Decode speed, 32 requests at a time | 845 tokens/s | 942 tokens/s |
+
+Both engines get the same previous tokens at every step, so one different choice does not affect the ones after it.
 
 ## Limits
 
