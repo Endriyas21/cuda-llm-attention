@@ -8,13 +8,13 @@ When an LLM writes text, every new token looks back at the keys and values of al
 
 | Folder | What it holds |
 |---|---|
-| `src/` | CUDA code: the first kernel (`attention.cu`), the main kernel (`decode_kernel.h`, `decode.cu`) and the NVRTC part (`jit.cu`) |
+| `src/` | CUDA code: the first kernel (`attention.cu`), the main kernel (`decode_kernel.h`, `decode.cu`), the fused kernels for the rest of a decode step (`fused.cu`) and the NVRTC part (`jit.cu`) |
 | `runtime/` | Paged KV cache, scheduler, kernel wrappers, model config and the engine that runs Qwen2 and Llama models |
-| `tools/` | Layer checker, model checker, speed test and kernel benchmark |
+| `tools/` | Layer checker, model checker, step profiler, speed test and kernel benchmark |
 | `tests/` | All tests. The cache, engine and checker tests need no GPU |
 | `results/` | Measured numbers |
 
-The engine uses the weights, norms and MLPs of the Hugging Face model. The rotary embedding, KV cache, layer loop and decode attention are its own.
+The engine uses the weights and MLPs of the Hugging Face model. The rotary embedding, KV cache, layer loop, decode attention and decode norms are its own. Prompts still use the Hugging Face norms.
 
 ## How the main kernel works
 
@@ -35,6 +35,7 @@ python -m tools.bench
 python -m tools.check_model --model Qwen/Qwen2.5-0.5B --jit
 python -m tools.check_model --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --jit
 python -m tools.speed --model Qwen/Qwen2.5-0.5B --jit
+python -m tools.profile_step --model Qwen/Qwen2.5-0.5B --jit
 ```
 
 ## How the layer checker works
@@ -82,12 +83,24 @@ For comparison, the Triton version takes 0.118 ms (split) and padded PyTorch tak
 
 | | Qwen2.5-0.5B | TinyLlama-1.1B |
 |---|---|---|
-| Same next token as Hugging Face | 99.83% of 12,600 steps | 99.87% of 12,600 steps |
+| Same next token as Hugging Face | 99.78% of 12,600 steps | 99.92% of 12,600 steps |
 | Layer check | all 123 parts passed | all 113 parts passed |
-| Error of the worst layer output, compared with fp16 rounding alone | 1.05x | 0.98x |
-| Decode speed, 32 requests at a time | 845 tokens/s | 942 tokens/s |
+| Error of the logits, compared with fp16 rounding alone | 0.99x | 0.94x |
+| Decode speed, 32 requests at a time | 2,642 tokens/s | 1,993 tokens/s |
 
 Both engines get the same previous tokens at every step, so one different choice does not affect the ones after it.
+
+**Fewer GPU launches per decode step**
+
+Profiling showed the GPU idle for more than half of each step, because Python could not launch its many small tasks fast enough. Two fused kernels, one matrix multiply for q, k and v, and sharing the rotary angles between layers removed most of the launches.
+
+| | Qwen2.5-0.5B | TinyLlama-1.1B |
+|---|---|---|
+| GPU tasks per step | 1,797 → 378 | 1,648 → 347 |
+| Time per step | 40.46 → 12.11 ms | 35.52 → 16.06 ms |
+| **Speedup** | **3.3x** | **2.2x** |
+
+Times are medians of 15 runs on the same GPU, taking turns between the two versions. Details are in [`results/faster_engine.md`](results/faster_engine.md).
 
 ## Limits
 
