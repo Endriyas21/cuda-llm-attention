@@ -2,6 +2,9 @@
 
     python -m tools.check_model --model Qwen/Qwen2.5-0.5B
     python -m tools.check_model --model TinyLlama/TinyLlama-1.1B-Chat-v1.0
+
+Split over two GPUs:
+    torchrun --nproc-per-node 2 -m tools.check_model --model Qwen/Qwen2.5-0.5B --jit
 """
 import argparse
 import json
@@ -11,6 +14,7 @@ import sys
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, logging
 
+from runtime import parallel
 from runtime.engine import Engine, generate
 from tools.layers import compare, first_failure, record_hf, record_ours, show
 
@@ -28,6 +32,13 @@ logging.set_verbosity_error()  # hide the same warning repeated for every prompt
 
 def load(name, dtype):
     return AutoModelForCausalLM.from_pretrained(name, dtype=dtype).cuda().eval()
+
+
+def split_engine(name, rank, size, **options):
+    """An engine that holds only this GPU's share of the weights."""
+    model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.half).eval()
+    config = parallel.split_model(model, rank, size)
+    return Engine(model.cuda(), config=config, reduce=parallel.all_reduce, **options)
 
 
 @torch.no_grad()
@@ -50,6 +61,8 @@ def main():
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--jit", action="store_true")
     args = parser.parse_args()
+    rank, size = parallel.start()
+    say = print if rank == 0 else (lambda *a: None)
 
     run = {}
     if args.jit:
@@ -59,17 +72,19 @@ def main():
     texts = [s.format(t) for t in TOPICS for s in STARTS][:args.prompts]
     prompts = [tokenizer(t, return_tensors="pt").input_ids[0].cuda() for t in texts]
     model = load(args.model, torch.half)
-    engine = Engine(model, **run)
-    print(engine.config)
+    engine = split_engine(args.model, rank, size, **run) if size > 1 else Engine(model, **run)
+    say(f"{size} GPU(s), each with", engine.config)
 
     theirs = hf_generate(model, prompts, args.new_tokens)
+    parallel.same_everywhere(theirs, "the Hugging Face tokens")
     ours = torch.cat([generate(engine, prompts[i:i + args.batch], args.new_tokens,
                                follow=theirs[i:i + args.batch])[0]
                       for i in range(0, len(prompts), args.batch)])
+    parallel.same_everywhere(ours, "our tokens")
     # The first token comes from the prompt pass, which uses PyTorch attention.
     same = ours[:, 1:] == theirs[:, 1:]
     agreement = same.float().mean().item()
-    print(f"next-token agreement: {agreement:.3%} "
+    say(f"next-token agreement: {agreement:.3%} "
           f"({int(same.sum())} of {same.numel()} decode steps)\n")
 
     # Layer check: 8 texts, the last 16 tokens of each through the decode kernel.
@@ -81,14 +96,18 @@ def main():
     torch.cuda.empty_cache()
     truth = record_hf(load(args.model, torch.float), texts, last=16)
     rows = compare(truth, floor, mine)
-    show(rows)
     bad = first_failure(rows)
+    parallel.stop()
+    if rank:
+        return 1 if bad or agreement < 0.99 else 0
+    show(rows)
     print("\nlayer check:", "FAILED" if bad else f"all {len(rows)} parts passed")
 
     os.makedirs("results", exist_ok=True)
-    path = f"results/check_{args.model.split('/')[-1]}.json"
+    path = f"results/check_{args.model.split('/')[-1]}{f'_{size}gpus' if size > 1 else ''}.json"
     with open(path, "w") as f:
         json.dump({"model": args.model, "gpu": torch.cuda.get_device_name(), "jit": args.jit,
+                   "gpus": size,
                    "agreement": agreement, "steps": same.numel(), "layers": rows}, f, indent=2)
     print("saved", path)
     return 1 if bad or agreement < 0.99 else 0
