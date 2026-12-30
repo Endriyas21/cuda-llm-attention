@@ -4,7 +4,7 @@ import sys
 import torch
 import torch.nn.functional as F
 
-from attention import attention
+from runtime.attention import attention
 
 LIMIT = 0.005  # the biggest gap we accept (fp16 rounds, so it is never 0)
 

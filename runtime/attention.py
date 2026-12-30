@@ -13,8 +13,8 @@ def _load():
     """Open libattention.so the first time it is needed."""
     global _lib
     if _lib is None:
-        folder = os.path.dirname(os.path.abspath(__file__))
-        _lib = ctypes.CDLL(os.path.join(folder, "libattention.so"))
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        _lib = ctypes.CDLL(os.path.join(root, "build", "libattention.so"))
         _lib.run_attention.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
         _lib.run_attention.restype = None
     return _lib

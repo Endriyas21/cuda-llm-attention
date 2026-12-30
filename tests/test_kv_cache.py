@@ -1,7 +1,7 @@
-"""Checks the page bookkeeping. Runs on the CPU: python test_kv_cache.py"""
+"""Checks the page bookkeeping. Runs on the CPU: python -m tests.test_kv_cache"""
 import torch
 
-from kv_cache import PagedKVCache
+from runtime.kv_cache import PagedKVCache
 
 
 def read(cache, rid):

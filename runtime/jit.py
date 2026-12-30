@@ -5,7 +5,7 @@ import shutil
 
 import torch
 
-FOLDER = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _lib = None
 _kernels = {}  # (D, G, P, KVH) -> compiled kernel
 
@@ -13,7 +13,7 @@ _kernels = {}  # (D, G, P, KVH) -> compiled kernel
 def _load():
     global _lib
     if _lib is None:
-        _lib = ctypes.CDLL(os.path.join(FOLDER, "libjit.so"))
+        _lib = ctypes.CDLL(os.path.join(ROOT, "build", "libjit.so"))
         _lib.jit_error.restype = _lib.jit_ptx.restype = ctypes.c_char_p
         _lib.jit_load.restype = ctypes.c_void_p
         _lib.jit_run.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_int] * 5
@@ -32,7 +32,7 @@ def include_folders():
 
 def compile_ptx(D, G, P, KVH, arch):
     """Compile the kernel with the sizes written in as constants."""
-    with open(os.path.join(FOLDER, "decode_kernel.h")) as f:
+    with open(os.path.join(ROOT, "src", "decode_kernel.h")) as f:
         source = f.read()
     options = [f"-DJIT_D={D}", f"-DJIT_G={G}", f"-DJIT_P={P}", f"-DJIT_KVH={KVH}",
                f"--gpu-architecture=compute_{arch}", "-std=c++17"]
