@@ -5,6 +5,11 @@
 
 Split over two GPUs:
     torchrun --nproc-per-node 2 -m tools.check_model --model Qwen/Qwen2.5-0.5B --jit
+
+A model too big for one GPU. Hugging Face spreads it over both GPUs and saves its tokens
+first. Then only the tokens are compared, because fp32 does not fit for the layer check.
+    python -m tools.check_model --model Qwen/Qwen2.5-7B --prompts 40 --save tokens.pt
+    torchrun --nproc-per-node 2 -m tools.check_model --model Qwen/Qwen2.5-7B --prompts 40 --tokens tokens.pt --jit
 """
 import argparse
 import json
@@ -36,9 +41,8 @@ def load(name, dtype):
 
 def split_engine(name, rank, size, **options):
     """An engine that holds only this GPU's share of the weights."""
-    model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.half).eval()
-    config = parallel.split_model(model, rank, size)
-    return Engine(model.cuda(), config=config, reduce=parallel.all_reduce, **options)
+    model, config = parallel.load_share(name, rank, size)
+    return Engine(model, config=config, reduce=parallel.all_reduce, **options)
 
 
 @torch.no_grad()
@@ -60,6 +64,8 @@ def main():
     parser.add_argument("--new-tokens", type=int, default=64)
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--jit", action="store_true")
+    parser.add_argument("--save", help="only save the Hugging Face tokens to this file")
+    parser.add_argument("--tokens", help="compare with the tokens in this file")
     args = parser.parse_args()
     rank, size = parallel.start()
     say = print if rank == 0 else (lambda *a: None)
@@ -71,11 +77,17 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     texts = [s.format(t) for t in TOPICS for s in STARTS][:args.prompts]
     prompts = [tokenizer(t, return_tensors="pt").input_ids[0].cuda() for t in texts]
-    model = load(args.model, torch.half)
+    if args.save:
+        model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.half, device_map="auto")
+        torch.save(hf_generate(model.eval(), prompts, args.new_tokens).cpu(), args.save)
+        print("saved", args.save)
+        return 0
+    model = None if args.tokens else load(args.model, torch.half)
     engine = split_engine(args.model, rank, size, **run) if size > 1 else Engine(model, **run)
     say(f"{size} GPU(s), each with", engine.config)
 
-    theirs = hf_generate(model, prompts, args.new_tokens)
+    theirs = (torch.load(args.tokens).cuda() if args.tokens
+              else hf_generate(model, prompts, args.new_tokens))
     parallel.same_everywhere(theirs, "the Hugging Face tokens")
     ours = torch.cat([generate(engine, prompts[i:i + args.batch], args.new_tokens,
                                follow=theirs[i:i + args.batch])[0]
@@ -86,6 +98,12 @@ def main():
     agreement = same.float().mean().item()
     say(f"next-token agreement: {agreement:.3%} "
           f"({int(same.sum())} of {same.numel()} decode steps)\n")
+
+    say(f"GPU memory in use: {torch.cuda.memory_allocated() / 1e9:.2f} GB, "
+        f"at most {torch.cuda.max_memory_allocated() / 1e9:.2f} GB")
+    if args.tokens:
+        parallel.stop()
+        return 0 if agreement >= 0.99 else 1
 
     # Layer check: 8 texts, the last 16 tokens of each through the decode kernel.
     texts = [torch.cat([p, t[:32]]) for p, t in zip(prompts[::25], theirs[::25])]
