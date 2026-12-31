@@ -4,6 +4,13 @@ CUDA C++ attention kernels for LLM decoding, callable from PyTorch.
 
 When an LLM writes text, every new token looks back at the keys and values of all earlier tokens. This library runs that step for many requests at once, each with its own length.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+  <img alt="One decode step. The scheduler cuts requests of different lengths into chunks. In every layer, two GPUs each compute half of the attention heads and half of the MLP, read a paged KV cache, and add their halves with two all-reduces. Inside a GPU block, 4 warps share the tokens, 32 threads read a key side by side, and softmax takes one pass." src="docs/architecture-light.svg">
+</picture>
+
+*One decode step on two GPUs. On one GPU, the same steps run without the all-reduces.*
+
 ## What is inside
 
 | Folder | What it holds |
