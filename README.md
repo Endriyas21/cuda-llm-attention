@@ -4,14 +4,21 @@ CUDA C++ attention kernels for LLM decoding, callable from PyTorch.
 
 When an LLM writes text, every new token looks back at the keys and values of all earlier tokens. This library runs that step for many requests at once, each with its own length.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+  <img alt="One decode step. The scheduler cuts requests of different lengths into chunks. In every layer, two GPUs each compute half of the attention heads and half of the MLP, read a paged KV cache, and add their halves with two all-reduces. Inside a GPU block, 4 warps share the tokens, 32 threads read a key side by side, and softmax takes one pass." src="docs/architecture-light.svg">
+</picture>
+
+*One decode step on two GPUs. On one GPU, the same steps run without the all-reduces.*
+
 ## What is inside
 
 | Folder | What it holds |
 |---|---|
 | `src/` | CUDA code: the first kernel (`attention.cu`), the main kernel (`decode_kernel.h`, `decode.cu`), the fused kernels for the rest of a decode step (`fused.cu`) and the NVRTC part (`jit.cu`) |
-| `runtime/` | Paged KV cache, scheduler, kernel wrappers, model config and the engine that runs Qwen2 and Llama models |
-| `tools/` | Layer checker, model checker, step profiler, speed test and kernel benchmark |
-| `tests/` | All tests. The cache, engine and checker tests need no GPU |
+| `runtime/` | Paged KV cache, scheduler, kernel wrappers, model config, the engine that runs Qwen2 and Llama models, and the split over two GPUs (`parallel.py`) |
+| `tools/` | Layer checker, model checker, step profiler, speed test, kernel benchmark and two-GPU benchmark |
+| `tests/` | All tests. The cache, engine, checker and two-process tests need no GPU |
 | `results/` | Measured numbers |
 
 The engine uses the weights and MLPs of the Hugging Face model. The rotary embedding, KV cache, layer loop, decode attention and decode norms are its own. Prompts still use the Hugging Face norms.
@@ -36,11 +43,19 @@ python -m tools.check_model --model Qwen/Qwen2.5-0.5B --jit
 python -m tools.check_model --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --jit
 python -m tools.speed --model Qwen/Qwen2.5-0.5B --jit
 python -m tools.profile_step --model Qwen/Qwen2.5-0.5B --jit
+
+# on two GPUs
+torchrun --nproc-per-node 2 -m tools.check_model --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --jit
+torchrun --nproc-per-node 2 -m tools.two_gpus --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --jit
 ```
 
 ## How the layer checker works
 
 It runs the same tokens through Hugging Face in fp32, Hugging Face in fp16, and this engine in fp16. The gap between the first two comes only from fp16 rounding, so it is the floor. Every part of every layer passes if this engine's error is at most twice the floor there. The first part that fails is where to look for the bug. The last 16 tokens of each text go through the decode kernel one at a time, so the kernel itself is what gets checked.
+
+## How one model runs on two GPUs
+
+Each GPU holds half of every attention and MLP matrix, and half of the KV cache. Each layer needs two all-reduces, one after attention and one after the MLP, to add the two partial results. The embedding, norms and output layer are copied to both GPUs. Each process reads only its own share from disk, so the full model never has to fit on one GPU.
 
 ## Results
 
@@ -102,9 +117,23 @@ Profiling showed the GPU idle for more than half of each step, because Python co
 
 Times are medians of 15 runs on the same GPU, taking turns between the two versions. Details are in [`results/faster_engine.md`](results/faster_engine.md).
 
+**Two GPUs (T4s connected by PCIe, 32 requests at a time)**
+
+| Model | One GPU | Two GPUs | Speedup | Same next token as Hugging Face |
+|---|---|---|---|---|
+| TinyLlama-1.1B | 15.54 ms | 13.84 ms | 1.12x | 99.83% of 12,600 steps |
+| Qwen2.5-1.5B | 21.61 ms | 19.03 ms | 1.14x | 99.79% of 6,300 steps |
+| Qwen2.5-7B | out of memory | 52.24 ms (613 tokens/s) | - | 99.72% of 2,520 steps |
+
+- The point of the split is models that one GPU cannot run. With 8 requests, the two smaller models are 6 to 9% slower on two GPUs.
+- Calling NCCL directly instead of through `torch.distributed` cut what each all-reduce adds to a TinyLlama step from 161 to 60 us. Before that, two GPUs were slower than one.
+
+Details and the cost model are in [`results/two_gpus.md`](results/two_gpus.md).
+
 ## Limits
 
 - One new token per request at a time. Prompts are processed with PyTorch attention.
 - fp16 only. Head size must be a multiple of 32, up to 128.
 - Up to 8 query heads per KV head.
 - Pages are not shared between requests.
+- The split needs a number of KV heads that divides evenly over the GPUs. Only two GPUs have been tested.

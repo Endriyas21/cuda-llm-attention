@@ -4,17 +4,19 @@ import sys
 
 import torch
 
-CPU = [["tests.test_kv_cache"], ["tests.test_engine"]]
+CPU = [["tests.test_kv_cache"], ["tests.test_engine"], ["tests.test_parallel"]]
 GPU = [["tests.test_attention"], ["tests.test_decode", "--all"], ["tests.test_fused"]]
+TWO_GPUS = [["torch.distributed.run", "--nproc-per-node", "2", "-m", "tests.test_direct_reduce"]]
 
 
 def main():
     has_gpu = torch.cuda.is_available()
     failed = []
-    for test in CPU + (GPU if has_gpu else []):
+    tests = CPU + (GPU if has_gpu else []) + (TWO_GPUS if torch.cuda.device_count() > 1 else [])
+    for test in tests:
         print(f"\n== {' '.join(test)}", flush=True)
         if subprocess.run([sys.executable, "-m", *test]).returncode:
-            failed.append(test[0])
+            failed.append(test[0] if test in CPU + GPU else test[-1])
     if not has_gpu:
         print("\nskipped (no GPU):", ", ".join(t[0] for t in GPU))
     print("\nFAILED: " + ", ".join(failed) if failed else "\nall tests passed")

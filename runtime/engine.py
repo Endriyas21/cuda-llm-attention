@@ -25,13 +25,17 @@ def rotate(x, cosine, sine):
 
 class Engine:
     def __init__(self, hf_model, num_pages=4096, page_size=16, run=generic,
-                 attention=decode, kv_dtype=torch.half, fused=None):
+                 attention=decode, kv_dtype=torch.half, fused=None,
+                 config=None, reduce=None):
         """attention: runtime.decode.decode, or reference_decode for tests on a CPU.
 
         fused: use the kernels in src/fused.cu for decode steps. Default: yes on a GPU.
+        config, reduce: only for a model split by runtime.parallel. config describes
+        this GPU's share, and reduce adds the partial results of all GPUs.
         """
         self.model, self.run, self.attention = hf_model, run, attention
-        self.config = c = ModelConfig.from_hf(hf_model.config)
+        self.config = c = config or ModelConfig.from_hf(hf_model.config)
+        self.reduce = reduce or (lambda x: x)
         self.device = hf_model.lm_head.weight.device
         self.fused = self.device.type == "cuda" if fused is None else fused
         self.cache = PagedKVCache(c.layers, num_pages, c.kv_heads, c.head_dim,
@@ -46,6 +50,9 @@ class Engine:
         """One weight matrix that computes q, k and v together."""
         parts = (attn.q_proj, attn.k_proj, attn.v_proj)
         weight = torch.cat([p.weight.detach() for p in parts])
+        # Let the three layers use the joined matrix, so that memory holds one copy.
+        for p, rows in zip(parts, weight.split([p.weight.shape[0] for p in parts])):
+            p.weight = torch.nn.Parameter(rows, requires_grad=False)
         bias = None if attn.q_proj.bias is None else torch.cat([p.bias.detach() for p in parts])
         return weight, bias
 
@@ -87,9 +94,9 @@ class Engine:
                 q, k = rotate(q, cosine, sine), rotate(k, cosine, sine)
                 self.cache.write(i, pages, slots, k, v)
             y = attend(i, q, k, v).reshape(len(tokens), -1).to(x.dtype)
-            x = x + note(f"{i}.attention", attn.o_proj(y))
+            x = x + note(f"{i}.attention", self.reduce(attn.o_proj(y)))
             y = note(f"{i}.mlp_norm", norm(layer.post_attention_layernorm, x))
-            x = note(f"{i}.output", x + note(f"{i}.mlp", layer.mlp(y)))
+            x = note(f"{i}.output", x + note(f"{i}.mlp", self.reduce(layer.mlp(y))))
         return note("logits", self.model.lm_head(note("final_norm", norm(body.norm, x))))
 
     def prefill(self, rid, tokens):
