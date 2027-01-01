@@ -11,6 +11,7 @@ from transformers import LlamaConfig, LlamaForCausalLM
 from runtime import parallel
 from runtime.engine import Engine, generate
 from runtime.reference import reference_decode
+from runtime.server import ModelBackend, Server, State
 from tests.test_engine import COMMON, layer_check, tiny
 from tools.layers import first_failure
 
@@ -23,9 +24,9 @@ def make(family):
                                         num_key_value_heads=2, **COMMON)).eval()
 
 
-def split(folder, family, rank, dtype, reduce=parallel.all_reduce):
+def split(folder, family, rank, dtype, reduce=parallel.all_reduce, pages=64):
     model, config = parallel.load_share(os.path.join(folder, family), rank, 2, dtype, "cpu")
-    return Engine(model, num_pages=64, attention=reference_decode, kv_dtype=dtype,
+    return Engine(model, num_pages=pages, attention=reference_decode, kv_dtype=dtype,
                   config=config, reduce=reduce)
 
 
@@ -51,6 +52,27 @@ def check(rank, family, folder):
               f"all {len(rows)} parts within the limit")
 
 
+def check_server(rank, folder):
+    """Each process runs its own server. The same requests must give the same decisions."""
+    def serve(pages, batch, prompts):
+        engine = split(folder, "llama", rank, torch.float, pages=pages)
+        server = Server(ModelBackend(engine), max_batch=batch, debug=True)
+        requests = [server.submit(p, 10) for p in prompts]
+        while server.step():
+            pass
+        assert all(r.state is State.FINISHED for r in requests), server.failure
+        return [r.output for r in requests], server.preemptions
+
+    prompts = [torch.randint(0, 300, (n,), generator=torch.Generator().manual_seed(n)).tolist()
+               for n in (30, 9, 21, 14, 26)]
+    want = [serve(16, 1, [p])[0][0] for p in prompts]
+    got, preemptions = serve(4, 5, prompts)
+    assert preemptions > 0 and got == want
+    parallel.same_everywhere(torch.tensor(got + [[preemptions] * 10]), "the servers")
+    if rank == 0:
+        print(f"server on 2 processes: same tokens as running alone, with {preemptions} preemptions")
+
+
 def check_missing_reduce(rank, folder):
     """Leave out one all-reduce, the MLP one of layer 1. The checker must name it."""
     calls = [0]
@@ -72,6 +94,7 @@ def worker(rank, folder):
     check(rank, "qwen2", folder)
     check(rank, "llama", folder)
     check_missing_reduce(rank, folder)
+    check_server(rank, folder)
     try:
         parallel.same_everywhere(torch.tensor(rank), "the ranks")
     except RuntimeError:
