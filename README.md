@@ -1,5 +1,7 @@
 # CUDA LLM attention
 
+[![tests](https://github.com/Endriyas21/cuda-llm-attention/actions/workflows/tests.yml/badge.svg)](https://github.com/Endriyas21/cuda-llm-attention/actions/workflows/tests.yml)
+
 CUDA C++ attention kernels for LLM decoding, callable from PyTorch.
 
 When an LLM writes text, every new token looks back at the keys and values of all earlier tokens. This library runs that step for many requests at once, each with its own length.
@@ -16,9 +18,9 @@ When an LLM writes text, every new token looks back at the keys and values of al
 | Folder | What it holds |
 |---|---|
 | `src/` | CUDA code: the first kernel (`attention.cu`), the main kernel (`decode_kernel.h`, `decode.cu`), the fused kernels for the rest of a decode step (`fused.cu`) and the NVRTC part (`jit.cu`) |
-| `runtime/` | Paged KV cache, scheduler, kernel wrappers, model config, the engine that runs Qwen2 and Llama models, and the split over two GPUs (`parallel.py`) |
-| `tools/` | Layer checker, model checker, step profiler, speed test, kernel benchmark and two-GPU benchmark |
-| `tests/` | All tests. The cache, engine, checker and two-process tests need no GPU |
+| `runtime/` | Paged KV cache, scheduler, kernel wrappers, model config, the engine that runs Qwen2 and Llama models, the split over two GPUs (`parallel.py`) and the server for many requests (`server.py`) |
+| `tools/` | Layer checker, model checker, step profiler, speed test, kernel benchmark, two-GPU benchmark and server workload |
+| `tests/` | All tests. The cache, server, engine, checker and two-process tests need no GPU and run on every push |
 | `results/` | Measured numbers |
 
 The engine uses the weights and MLPs of the Hugging Face model. The rotary embedding, KV cache, layer loop, decode attention and decode norms are its own. Prompts still use the Hugging Face norms.
@@ -43,6 +45,7 @@ python -m tools.check_model --model Qwen/Qwen2.5-0.5B --jit
 python -m tools.check_model --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --jit
 python -m tools.speed --model Qwen/Qwen2.5-0.5B --jit
 python -m tools.profile_step --model Qwen/Qwen2.5-0.5B --jit
+python -m tools.serve --model Qwen/Qwen2.5-0.5B --jit
 
 # on two GPUs
 torchrun --nproc-per-node 2 -m tools.check_model --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --jit
@@ -56,6 +59,18 @@ It runs the same tokens through Hugging Face in fp32, Hugging Face in fp16, and 
 ## How one model runs on two GPUs
 
 Each GPU holds half of every attention and MLP matrix, and half of the KV cache. Each layer needs two all-reduces, one after attention and one after the MLP, to add the two partial results. The embedding, norms and output layer are copied to both GPUs. Each process reads only its own share from disk, so the full model never has to fit on one GPU.
+
+## What happens when something goes wrong
+
+`runtime/server.py` runs many requests at once. Requests start in the order they arrive.
+
+- **No free pages:** the request that started last gives back all its pages and waits at the front of the queue. Later it starts again, with the tokens it already made added to its prompt. The oldest request is never preempted, so the server always makes progress. Computing the keys and values again costs time, but nothing has to be copied out of the GPU.
+- **Cancelled request:** its pages are free right away.
+- **Wrong request:** an empty prompt, an unknown token or a request that can never fit is rejected with a reason.
+- **NaN or infinity from the model:** only that request fails.
+- **GPU error:** after a failed launch nothing on the GPU can be trusted, so every open request fails with the CUDA error, and new ones are rejected.
+
+`tests/test_server.py` runs 1,000 random workloads with cancellations, a small page pool and faults put in on purpose. After every step it checks that each page is free or has exactly one owner. At the end, every finished request must have the same tokens as when it runs alone.
 
 ## Results
 
@@ -130,10 +145,20 @@ Times are medians of 15 runs on the same GPU, taking turns between the two versi
 
 Details and the cost model are in [`results/two_gpus.md`](results/two_gpus.md).
 
+**Server with too few pages (200 requests, up to 32 at a time)**
+
+| | Qwen2.5-0.5B, enough pages | 40% of the pages | TinyLlama-1.1B, enough pages | 40% of the pages |
+|---|---|---|---|---|
+| Preemptions | 0 | 61 | 0 | 52 |
+| Tokens/s, prompts included | 1,117 | 753 | 808 | 535 |
+
+With 40% of the pages, no request is lost and the server is about a third slower. 349 of 353 finished requests have the same tokens in both runs. Details are in [`results/server.md`](results/server.md).
+
 ## Limits
 
 - One new token per request at a time. Prompts are processed with PyTorch attention.
 - fp16 only. Head size must be a multiple of 32, up to 128.
 - Up to 8 query heads per KV head.
 - Pages are not shared between requests.
+- The server processes prompts one at a time, and a GPU error needs a new process. On two GPUs, an error on one GPU is not passed on to the other.
 - The split needs a number of KV heads that divides evenly over the GPUs. Only two GPUs have been tested.
