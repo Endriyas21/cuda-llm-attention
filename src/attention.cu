@@ -1,5 +1,7 @@
 #include <cuda_fp16.h>
 
+#include "errors.h"
+
 const int T = 128;       // threads in each block
 const int MAX_W = 2048;  // the most words one job can have
 
@@ -89,7 +91,8 @@ __global__ void attention_kernel(const half* q, const half* K,
 }
 
 // Called from Python. The arrays are already in GPU memory.
-extern "C" void run_attention(const half* q, const half* K, const half* V,
+extern "C" int run_attention(const half* q, const half* K, const half* V,
                               half* out, int jobs, int W, int D) {
   attention_kernel<<<jobs, T>>>(q, K, V, out, W, D);
+  return CHECK_CUDA(cudaGetLastError());
 }

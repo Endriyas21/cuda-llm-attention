@@ -5,6 +5,8 @@ import shutil
 
 import torch
 
+from runtime.native import GpuError
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _lib = None
 _kernels = {}  # (D, G, P, KVH) -> compiled kernel
@@ -53,8 +55,8 @@ def run(pointers, blocks, chunks, D, G, P, KVH):
         compile_ptx(D, G, P, KVH, f"{major}{minor}")
         kernel = lib.jit_load()
         if not kernel:
-            raise RuntimeError("JIT load failed: " + lib.jit_error().decode())
+            raise GpuError("JIT load failed: " + lib.jit_error().decode())
         _kernels[key] = kernel
     array = (ctypes.c_void_p * 10)(*pointers)
     if lib.jit_run(_kernels[key], array, blocks, D, G, P, KVH):
-        raise RuntimeError("JIT launch failed: " + lib.jit_error().decode())
+        raise GpuError("JIT launch failed: " + lib.jit_error().decode())

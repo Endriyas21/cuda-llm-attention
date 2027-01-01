@@ -2,6 +2,7 @@
 // Each one is a single launch, so Python has far fewer tasks to hand out.
 #include <cuda_fp16.h>
 
+#include "errors.h"
 #include "warp_sum.h"
 
 // RMSNorm: out = weight * x / sqrt(mean(x * x) + eps), one block per row.
@@ -70,13 +71,15 @@ __global__ void prepare_kernel(const half* qkv, const float* cosine, const float
 }
 
 // Called from Python. The arrays are already in GPU memory.
-extern "C" void run_norm(const half* x, const half* weight, half* out,
+extern "C" int run_norm(const half* x, const half* weight, half* out,
                          int rows, int N, float eps) {
   norm_kernel<<<rows, 128>>>(x, weight, out, N, eps);
+  return CHECK_CUDA(cudaGetLastError());
 }
 
-extern "C" void run_prepare(const half* qkv, const float* cosine, const float* sine,
+extern "C" int run_prepare(const half* qkv, const float* cosine, const float* sine,
                             const int* page, const int* slot, half* q_out, half* K,
                             half* V, int rows, int H, int KVH, int D, int P) {
   prepare_kernel<<<rows, 128>>>(qkv, cosine, sine, page, slot, q_out, K, V, H, KVH, D, P);
+  return CHECK_CUDA(cudaGetLastError());
 }

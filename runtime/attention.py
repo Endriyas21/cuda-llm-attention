@@ -1,8 +1,9 @@
 """PyTorch wrapper for the CUDA attention kernel."""
-import ctypes
-import os
+from ctypes import c_int, c_void_p
 
 import torch
+
+from runtime.native import load
 
 MAX_W = 2048  # must match MAX_W in attention.cu
 
@@ -13,10 +14,7 @@ def _load():
     """Open libattention.so the first time it is needed."""
     global _lib
     if _lib is None:
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        _lib = ctypes.CDLL(os.path.join(root, "build", "libattention.so"))
-        _lib.run_attention.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
-        _lib.run_attention.restype = None
+        _lib = load("attention", {"run_attention": [c_void_p] * 4 + [c_int] * 3})
     return _lib
 
 

@@ -75,8 +75,12 @@ extern "C" int jit_compile(const char* source, const char** options, int count) 
 extern "C" void* jit_load() {
   if (!open_driver()) return nullptr;
   int device;
-  cudaGetDevice(&device);
-  cudaSetDevice(device);  // makes sure this thread has the GPU ready
+  cudaError_t ready = cudaGetDevice(&device);
+  if (ready == cudaSuccess) ready = cudaSetDevice(device);  // this thread needs the GPU ready
+  if (ready != cudaSuccess) {
+    error = cudaGetErrorString(ready);
+    return nullptr;
+  }
   CUmodule module;
   CUfunction kernel;
   CUresult result = driver.load(&module, ptx.c_str());

@@ -1,4 +1,5 @@
 #include "decode_kernel.h"
+#include "errors.h"
 
 // Joins the chunks of each request into the final answer.
 // One block handles one request and one KV head. No thread needs another's
@@ -28,7 +29,7 @@ __global__ void merge_kernel(const float* part_ms, const float* part_acc,
 }
 
 // Called from Python. The arrays are already in GPU memory.
-extern "C" void run_decode(const half* q, const half* K, const half* V,
+extern "C" int run_decode(const half* q, const half* K, const half* V,
                            const int* page_ids, const int* page_starts,
                            const int* chunk_req, const int* chunk_begin,
                            const int* chunk_end, float* part_ms, float* part_acc,
@@ -36,11 +37,13 @@ extern "C" void run_decode(const half* q, const half* K, const half* V,
   int blocks = chunks * KVH;
   int threads = WARPS * 32;
   decode_kernel<<<blocks, threads>>>(q, K, V, page_ids, page_starts, chunk_req, chunk_begin, chunk_end, part_ms, part_acc, D, G, P, KVH);
+  return CHECK_CUDA(cudaGetLastError());
 }
 
-extern "C" void run_merge(const float* part_ms, const float* part_acc,
+extern "C" int run_merge(const float* part_ms, const float* part_acc,
                           const int* first, half* out, int requests,
                           int D, int G, int KVH) {
   int blocks = requests * KVH;
   merge_kernel<<<blocks, 128>>>(part_ms, part_acc, first, out, D, G, KVH);
+  return CHECK_CUDA(cudaGetLastError());
 }

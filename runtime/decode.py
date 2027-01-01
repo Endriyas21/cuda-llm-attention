@@ -1,22 +1,19 @@
 """Batched decode attention over a paged KV cache."""
-import ctypes
-import os
+from ctypes import c_int, c_void_p
 
 import torch
 
+from runtime.native import load
+
 MAX_G, MAX_D = 8, 128  # must match decode_kernel.h
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BUILD = os.path.join(ROOT, "build")
 _lib = None
 
 
 def _load():
     global _lib
     if _lib is None:
-        _lib = ctypes.CDLL(os.path.join(BUILD, "libdecode.so"))
-        _lib.run_decode.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 5
-        _lib.run_merge.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 4
-        _lib.run_decode.restype = _lib.run_merge.restype = None
+        _lib = load("decode", {"run_decode": [c_void_p] * 10 + [c_int] * 5,
+                               "run_merge": [c_void_p] * 4 + [c_int] * 4})
     return _lib
 
 

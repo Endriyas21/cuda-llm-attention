@@ -1,20 +1,18 @@
 """Wrappers for the fused kernels in src/fused.cu."""
-import ctypes
-import os
+from ctypes import c_float, c_int, c_void_p
 
 import torch
 
-BUILD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build")
+from runtime.native import load
+
 _lib = None
 
 
 def _load():
     global _lib
     if _lib is None:
-        _lib = ctypes.CDLL(os.path.join(BUILD, "libfused.so"))
-        _lib.run_norm.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 2 + [ctypes.c_float]
-        _lib.run_prepare.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5
-        _lib.run_norm.restype = _lib.run_prepare.restype = None
+        _lib = load("fused", {"run_norm": [c_void_p] * 3 + [c_int] * 2 + [c_float],
+                              "run_prepare": [c_void_p] * 8 + [c_int] * 5})
     return _lib
 
 
